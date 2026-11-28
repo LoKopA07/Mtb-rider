@@ -1,4 +1,3 @@
-
 name: Build Android APK (Godot)
 
 on:
@@ -19,14 +18,16 @@ jobs:
       JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
 
     steps:
-      # 1. Download repository
+
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Unpack Godot project
+      # 2. Unpack project
       - name: Unpack project
         run: |
           set -eux
+
           rm -rf game
           mkdir -p game
 
@@ -37,78 +38,84 @@ jobs:
 
           ls -la game
 
-      # 3. Automatically fix project.godot
+      # 3. Fix ETC2 ASTC setting WITHOUT Python
       - name: Fix ETC2 ASTC import setting
         run: |
           set -eux
           cd game
 
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
+          KEY="textures/vram_compression/import_etc2_astc"
+          TEMP_FILE="$(mktemp)"
 
-          path = Path("project.godot")
-          lines = path.read_text(encoding="utf-8").splitlines()
+          awk -v key="$KEY" '
+          BEGIN {
+              section = ""
+              found = 0
+              written = 0
+          }
 
-          section = None
-          found_section = False
-          inserted = False
-          result = []
+          /^\[/ {
+              if (section == "[rendering]" && !written) {
+                  print key "=true"
+                  written = 1
+              }
 
-          key = "textures/vram_compression/import_etc2_astc"
+              section = $0
 
-          for line in lines:
-              stripped = line.strip()
+              if (section == "[rendering]") {
+                  found = 1
+              }
 
-              if stripped.startswith("[") and stripped.endswith("]"):
-                  if section == "rendering" and not inserted:
-                      result.append(f"{key}=true")
-                      inserted = True
+              print
+              next
+          }
 
-                  section = stripped[1:-1]
-                  if section == "rendering":
-                      found_section = True
+          {
+              trimmed = $0
+              sub(/^[ \t]+/, "", trimmed)
 
-                  result.append(line)
-                  continue
+              if (section == "[rendering]" &&
+                  trimmed ~ ("^" key "[ \t]*=")) {
+                  if (!written) {
+                      print key "=true"
+                      written = 1
+                  }
+                  next
+              }
 
-              if section == "rendering" and re.match(
-                  r"^\s*" + re.escape(key) + r"\s*=",
-                  line
-              ):
-                  if not inserted:
-                      result.append(f"{key}=true")
-                      inserted = True
-                  continue
+              print
+          }
 
-              result.append(line)
+          END {
+              if (section == "[rendering]" && !written) {
+                  print key "=true"
+                  written = 1
+              }
 
-          if not found_section:
-              result.extend(["", "[rendering]"])
+              if (!found) {
+                  print ""
+                  print "[rendering]"
+                  print key "=true"
+              }
+          }
+          ' project.godot > "$TEMP_FILE"
 
-          if not inserted:
-              result.append(f"{key}=true")
+          mv "$TEMP_FILE" project.godot
 
-          path.write_text(
-              "\n".join(result) + "\n",
-              encoding="utf-8"
-          )
-
-          print("Updated project.godot:")
-          print(f"{key}=true")
-          PY
-
+          echo "ETC2/ASTC setting:"
           grep -n "import_etc2_astc" project.godot
 
-      # 4. Install Godot export templates
+      # 4. Install export templates
       - name: Install Godot 4.3 export templates
         run: |
           set -eux
 
           TEMPLATE_VERSION="4.3.stable"
+
           TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/$TEMPLATE_VERSION"
 
-          mkdir -p "$TEMPLATE_DIR" /tmp/godot-templates
+          mkdir -p "$TEMPLATE_DIR"
+          mkdir -p /tmp/godot-templates
 
           TEMPLATE_URL="https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz"
 
@@ -122,11 +129,16 @@ jobs:
           elif command -v wget >/dev/null 2>&1; then
             wget -O "$TEMPLATE_ARCHIVE" "$TEMPLATE_URL"
 
-          elif command -v python3 >/dev/null 2>&1; then
-            python3 -c 'import urllib.request; urllib.request.urlretrieve("'"$TEMPLATE_URL"'", "'"$TEMPLATE_ARCHIVE"'")'
+          elif command -v apt-get >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends curl
+
+            curl --fail --location --retry 3 \
+              "$TEMPLATE_URL" \
+              --output "$TEMPLATE_ARCHIVE"
 
           else
-            echo "::error::Cannot download Godot templates."
+            echo "::error::Cannot download export templates."
             exit 1
           fi
 
@@ -145,10 +157,10 @@ jobs:
           test -s "$TEMPLATE_DIR/android_debug.apk"
           test -s "$TEMPLATE_DIR/android_release.apk"
 
-          echo "Export templates installed:"
+          echo "Templates installed:"
           ls -lh "$TEMPLATE_DIR"
 
-      # 5. Configure Android SDK and Java
+      # 5. Configure Android SDK
       - name: Configure Android SDK and Java
         run: |
           set -eux
@@ -160,18 +172,18 @@ jobs:
           test -x "$JAVA_HOME/bin/javac"
 
           SDKMANAGER="$(find "$SDK/cmdline-tools" \
-            -name sdkmanager -print -quit 2>/dev/null || true)"
+            -type f -name sdkmanager 2>/dev/null | sort | tail -n 1)"
 
           if [ -z "$SDKMANAGER" ]; then
             SDKMANAGER="$(command -v sdkmanager || true)"
           fi
 
           if [ -z "$SDKMANAGER" ]; then
-            echo "::error::Android sdkmanager not found."
+            echo "::error::sdkmanager not found."
             exit 1
           fi
 
-          echo "Using sdkmanager: $SDKMANAGER"
+          echo "SDK Manager: $SDKMANAGER"
 
           yes | "$SDKMANAGER" \
             --sdk_root="$SDK" \
@@ -196,18 +208,16 @@ jobs:
 
           java -version
 
-          "$SDK/platform-tools/adb" version
+          adb version
 
-          ls -la "$SDK/build-tools/34.0.0"
-
-      # 6. Configure Godot Android export settings
+      # 6. Configure Godot Android settings
       - name: Configure Godot Android export settings
         run: |
           set -eux
 
           mkdir -p "$HOME/.config/godot"
 
-          "$JAVA_HOME/bin/keytool" -genkeypair \
+          keytool -genkeypair \
             -keystore "$HOME/debug.keystore" \
             -storetype JKS \
             -storepass android \
@@ -219,6 +229,7 @@ jobs:
             -dname "CN=Android Debug,O=Android,C=US"
 
           for SETTINGS in editor_settings-4.tres editor_settings-4.3.tres; do
+
             cat > "$HOME/.config/godot/$SETTINGS" <<EOF
           [gd_resource type="EditorSettings" format=3]
 
@@ -231,15 +242,14 @@ jobs:
           export/android/force_system_user = false
           export/android/shutdown_adb_on_exit = true
           EOF
+
           done
 
-          "$JAVA_HOME/bin/keytool" -list \
+          keytool -list \
             -keystore "$HOME/debug.keystore" \
             -storepass android
 
-          cat "$HOME/.config/godot/editor_settings-4.3.tres"
-
-      # 7. Check Android export preset
+      # 7. Validate export preset
       - name: Validate Android export preset
         run: |
           set -eux
@@ -248,7 +258,7 @@ jobs:
           grep -q '^name="Android"$' export_presets.cfg
           grep -q '^platform="Android"$' export_presets.cfg
 
-          echo "Android export preset found."
+          echo "Android preset found."
 
           grep -nE \
             'name="Android"|platform="Android"|arm64' \
@@ -272,23 +282,20 @@ jobs:
             --path . \
             --quit
 
-      # 9. Diagnose Godot configuration
+      # 9. Diagnose configuration
       - name: Diagnose Godot configuration
         run: |
           set -eux
           cd game
 
-          echo "Checking project configuration..."
-
-          godot --headless \
-            --editor \
-            --path . \
-            --quit \
-            --verbose \
-            2>&1 | tee diagnostic.log
+          echo "Checking project.godot..."
+          grep -n "import_etc2_astc" project.godot
 
           echo "Checking Android SDK..."
           test -d "$ANDROID_SDK_ROOT/platforms/android-34"
+
+          echo "Checking Android Build Tools..."
+          test -d "$ANDROID_SDK_ROOT/build-tools/34.0.0"
 
           echo "Checking Java..."
           java -version
@@ -296,17 +303,18 @@ jobs:
           echo "Checking export templates..."
           test -s "$HOME/.local/share/godot/export_templates/4.3.stable/android_debug.apk"
 
-          echo "Configuration diagnostics completed."
+          echo "Diagnostics completed."
 
       # 10. Export Android APK
       - name: Export Android debug APK
+        shell: bash
         run: |
-          set -eux
+          set -euxo pipefail
           cd game
 
           mkdir -p build
 
-          echo "Starting Android APK export..."
+          echo "Starting Android export..."
 
           godot --headless \
             --verbose \
@@ -316,11 +324,9 @@ jobs:
             2>&1 | tee export.log
 
           if [ ! -s build/mtb-rider.apk ]; then
-            echo "::error::Godot did not create the APK."
+            echo "::error::APK was not created."
 
-            echo "Export log:"
             cat export.log
-
             exit 1
           fi
 
