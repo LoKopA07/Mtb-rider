@@ -38,9 +38,26 @@ jobs:
           TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/$TEMPLATE_VERSION"
           mkdir -p "$TEMPLATE_DIR" /tmp/godot-templates
 
-          curl --fail --location --retry 3 \
-            "https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz" \
-            --output /tmp/godot-templates/export_templates.tpz
+          TEMPLATE_URL="https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz"
+          TEMPLATE_ARCHIVE="/tmp/godot-templates/export_templates.tpz"
+
+          # The Godot CI image may not include curl or wget.
+          if command -v curl >/dev/null 2>&1; then
+            curl --fail --location --retry 3 "$TEMPLATE_URL" --output "$TEMPLATE_ARCHIVE"
+          elif command -v wget >/dev/null 2>&1; then
+            wget -O "$TEMPLATE_ARCHIVE" "$TEMPLATE_URL"
+          elif command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import urllib.request; urllib.request.urlretrieve("'"$TEMPLATE_URL"'", "'"$TEMPLATE_ARCHIVE"'")'
+          elif command -v apt-get >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends curl
+            curl --fail --location --retry 3 "$TEMPLATE_URL" --output "$TEMPLATE_ARCHIVE"
+          else
+            echo "::error::No curl, wget, Python 3, or apt-get is available to download Godot export templates."
+            exit 1
+          fi
+
+          test -s "$TEMPLATE_ARCHIVE"
 
           unzip -q /tmp/godot-templates/export_templates.tpz -d /tmp/godot-templates/unpacked
           test -d /tmp/godot-templates/unpacked/templates
