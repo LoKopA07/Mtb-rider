@@ -1,3 +1,4 @@
+
 name: Build Android APK (Godot)
 
 on:
@@ -18,74 +19,166 @@ jobs:
       JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
 
     steps:
+      # 1. Download repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Unpack Godot project
       - name: Unpack project
         run: |
           set -eux
           rm -rf game
           mkdir -p game
+
           unzip -q project.zip -d game
+
           test -f game/project.godot
           test -f game/export_presets.cfg
+
           ls -la game
 
+      # 3. Automatically fix project.godot
+      - name: Fix ETC2 ASTC import setting
+        run: |
+          set -eux
+          cd game
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("project.godot")
+          lines = path.read_text(encoding="utf-8").splitlines()
+
+          section = None
+          found_section = False
+          inserted = False
+          result = []
+
+          key = "textures/vram_compression/import_etc2_astc"
+
+          for line in lines:
+              stripped = line.strip()
+
+              if stripped.startswith("[") and stripped.endswith("]"):
+                  if section == "rendering" and not inserted:
+                      result.append(f"{key}=true")
+                      inserted = True
+
+                  section = stripped[1:-1]
+                  if section == "rendering":
+                      found_section = True
+
+                  result.append(line)
+                  continue
+
+              if section == "rendering" and re.match(
+                  r"^\s*" + re.escape(key) + r"\s*=",
+                  line
+              ):
+                  if not inserted:
+                      result.append(f"{key}=true")
+                      inserted = True
+                  continue
+
+              result.append(line)
+
+          if not found_section:
+              result.extend(["", "[rendering]"])
+
+          if not inserted:
+              result.append(f"{key}=true")
+
+          path.write_text(
+              "\n".join(result) + "\n",
+              encoding="utf-8"
+          )
+
+          print("Updated project.godot:")
+          print(f"{key}=true")
+          PY
+
+          grep -n "import_etc2_astc" project.godot
+
+      # 4. Install Godot export templates
       - name: Install Godot 4.3 export templates
         run: |
           set -eux
+
           TEMPLATE_VERSION="4.3.stable"
           TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/$TEMPLATE_VERSION"
+
           mkdir -p "$TEMPLATE_DIR" /tmp/godot-templates
 
           TEMPLATE_URL="https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz"
+
           TEMPLATE_ARCHIVE="/tmp/godot-templates/export_templates.tpz"
 
-          # The Godot CI image may not include curl or wget.
           if command -v curl >/dev/null 2>&1; then
-            curl --fail --location --retry 3 "$TEMPLATE_URL" --output "$TEMPLATE_ARCHIVE"
+            curl --fail --location --retry 3 \
+              "$TEMPLATE_URL" \
+              --output "$TEMPLATE_ARCHIVE"
+
           elif command -v wget >/dev/null 2>&1; then
             wget -O "$TEMPLATE_ARCHIVE" "$TEMPLATE_URL"
+
           elif command -v python3 >/dev/null 2>&1; then
             python3 -c 'import urllib.request; urllib.request.urlretrieve("'"$TEMPLATE_URL"'", "'"$TEMPLATE_ARCHIVE"'")'
-          elif command -v apt-get >/dev/null 2>&1; then
-            apt-get update
-            apt-get install -y --no-install-recommends curl
-            curl --fail --location --retry 3 "$TEMPLATE_URL" --output "$TEMPLATE_ARCHIVE"
+
           else
-            echo "::error::No curl, wget, Python 3, or apt-get is available to download Godot export templates."
+            echo "::error::Cannot download Godot templates."
             exit 1
           fi
 
           test -s "$TEMPLATE_ARCHIVE"
 
-          unzip -q /tmp/godot-templates/export_templates.tpz -d /tmp/godot-templates/unpacked
-          test -d /tmp/godot-templates/unpacked/templates
-          cp -a /tmp/godot-templates/unpacked/templates/. "$TEMPLATE_DIR/"
+          mkdir -p /tmp/godot-templates/unpacked
 
-          echo "Installed export templates:"
-          ls -lh "$TEMPLATE_DIR"
+          unzip -q "$TEMPLATE_ARCHIVE" \
+            -d /tmp/godot-templates/unpacked
+
+          test -d /tmp/godot-templates/unpacked/templates
+
+          cp -a /tmp/godot-templates/unpacked/templates/. \
+            "$TEMPLATE_DIR/"
+
           test -s "$TEMPLATE_DIR/android_debug.apk"
           test -s "$TEMPLATE_DIR/android_release.apk"
 
+          echo "Export templates installed:"
+          ls -lh "$TEMPLATE_DIR"
+
+      # 5. Configure Android SDK and Java
       - name: Configure Android SDK and Java
         run: |
           set -eux
 
           SDK="$ANDROID_SDK_ROOT"
+
           test -d "$SDK"
           test -x "$JAVA_HOME/bin/java"
           test -x "$JAVA_HOME/bin/javac"
 
-          SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort | tail -n 1)"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" \
+            -name sdkmanager -print -quit 2>/dev/null || true)"
+
           if [ -z "$SDKMANAGER" ]; then
             SDKMANAGER="$(command -v sdkmanager || true)"
           fi
-          test -n "$SDKMANAGER"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager not found."
+            exit 1
+          fi
+
           echo "Using sdkmanager: $SDKMANAGER"
 
-          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null
-          "$SDKMANAGER" --sdk_root="$SDK" \
+          yes | "$SDKMANAGER" \
+            --sdk_root="$SDK" \
+            --licenses || true
+
+          "$SDKMANAGER" \
+            --sdk_root="$SDK" \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0"
@@ -97,19 +190,24 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
           echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
           echo "$SDK/platform-tools" >> "$GITHUB_PATH"
 
           java -version
+
           "$SDK/platform-tools/adb" version
+
           ls -la "$SDK/build-tools/34.0.0"
 
+      # 6. Configure Godot Android export settings
       - name: Configure Godot Android export settings
         run: |
           set -eux
+
           mkdir -p "$HOME/.config/godot"
 
-          keytool -genkeypair \
+          "$JAVA_HOME/bin/keytool" -genkeypair \
             -keystore "$HOME/debug.keystore" \
             -storetype JKS \
             -storepass android \
@@ -135,41 +233,110 @@ jobs:
           EOF
           done
 
-          keytool -list -keystore "$HOME/debug.keystore" -storepass android
+          "$JAVA_HOME/bin/keytool" -list \
+            -keystore "$HOME/debug.keystore" \
+            -storepass android
+
           cat "$HOME/.config/godot/editor_settings-4.3.tres"
 
+      # 7. Check Android export preset
+      - name: Validate Android export preset
+        run: |
+          set -eux
+          cd game
+
+          grep -q '^name="Android"$' export_presets.cfg
+          grep -q '^platform="Android"$' export_presets.cfg
+
+          echo "Android export preset found."
+
+          grep -nE \
+            'name="Android"|platform="Android"|arm64' \
+            export_presets.cfg || true
+
+      # 8. Import Godot project
       - name: Import Godot project
         run: |
           set -eux
           cd game
-          godot --headless --editor --path . --import
-          godot --headless --editor --path . --quit
 
+          godot --version
+
+          godot --headless \
+            --editor \
+            --path . \
+            --import
+
+          godot --headless \
+            --editor \
+            --path . \
+            --quit
+
+      # 9. Diagnose Godot configuration
+      - name: Diagnose Godot configuration
+        run: |
+          set -eux
+          cd game
+
+          echo "Checking project configuration..."
+
+          godot --headless \
+            --editor \
+            --path . \
+            --quit \
+            --verbose \
+            2>&1 | tee diagnostic.log
+
+          echo "Checking Android SDK..."
+          test -d "$ANDROID_SDK_ROOT/platforms/android-34"
+
+          echo "Checking Java..."
+          java -version
+
+          echo "Checking export templates..."
+          test -s "$HOME/.local/share/godot/export_templates/4.3.stable/android_debug.apk"
+
+          echo "Configuration diagnostics completed."
+
+      # 10. Export Android APK
       - name: Export Android debug APK
         run: |
           set -eux
           cd game
+
           mkdir -p build
 
-          godot --headless --verbose --path . \
-            --export-debug "Android" build/mtb-rider.apk \
+          echo "Starting Android APK export..."
+
+          godot --headless \
+            --verbose \
+            --path . \
+            --export-debug "Android" \
+            build/mtb-rider.apk \
             2>&1 | tee export.log
 
           if [ ! -s build/mtb-rider.apk ]; then
-            echo "::error::Godot did not create the APK. Export log follows."
+            echo "::error::Godot did not create the APK."
+
+            echo "Export log:"
             cat export.log
+
             exit 1
           fi
 
+          echo "APK successfully created:"
           ls -lh build/mtb-rider.apk
 
+      # 11. Upload APK artifact
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: mtb-rider-apk
           path: game/build/mtb-rider.apk
           if-no-files-found: error
+          retention-days: 30
 
+      # 12. Publish GitHub release
       - name: Publish GitHub release
         if: success()
         uses: softprops/action-gh-release@v2
